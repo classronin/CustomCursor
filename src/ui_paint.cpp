@@ -1,5 +1,6 @@
 // ui_paint.cpp - 整帧自绘：标题栏/菜单/三栏/底栏/作者面板/预览，以及它们自有的 GDI 资源。
 #include "core.h"
+#include "resource.h"
 #include "ClassRonin_QRData.h"
 #include "ui_layout.h"
 #include "ui_commands.h"
@@ -10,6 +11,8 @@
 static HBITMAP s_qrBitmap = nullptr;        // 作者面板二维码 200×200（顶向下 DIB）
 static void*    s_qrBits = nullptr;
 static PaintSurface s_surface;              // WM_PAINT 的双缓冲表面
+static HICON    s_titleIcon = nullptr;      // 标题栏左上角的应用图标（IDI_APP 按当前 DPI 取一份）
+static int      s_titleIconPx = 0;
 
 static void DrawButtons(HDC dc, const RECT& rc, const std::wstring& label, bool primary, bool hovered, bool active)
 {
@@ -49,15 +52,29 @@ static void DrawTitleGlyphs(HDC dc)
 	}
 }
 
+// 标题栏图标：和 exe 里是同一份 IDI_APP（app.ico），按当前 DPI 的边长取一次就留着，
+// 免得每帧 LoadImage；DPI 变了（size 变了）重建。资源取不到时退回自绘箭头，不至于开天窗。
+static HICON TitleIcon(int px)
+{
+	if (s_titleIcon && s_titleIconPx == px) return s_titleIcon;
+	if (s_titleIcon) { DestroyIcon(s_titleIcon); s_titleIcon = nullptr; }
+	s_titleIcon = (HICON)LoadImageW(g.instance, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, px, px, LR_DEFAULTCOLOR);
+	s_titleIconPx = px;
+	return s_titleIcon;
+}
+
 static void DrawTitleBar(HDC dc)
 {
 	RECT tr = TitleRect();
 	Fill(dc, tr, g_theme.panel);
 	Line(dc, tr.left, tr.bottom - 1, tr.right, tr.bottom - 1, g_theme.border);
 
-	int icon = S(18);
+	// 20px = app.ico 里的原生一格：按原生尺寸画，Windows 不用缩放，白边和箭头才是硬的
+	int icon = S(20);
 	RECT glyph = { tr.left + PadSize(), (tr.top + tr.bottom - icon) / 2, tr.left + PadSize() + icon, (tr.top + tr.bottom - icon) / 2 + icon };
-	DrawArrowGlyph(dc, glyph, g_theme.text, g_theme.text);
+	HICON appIcon = TitleIcon(icon);
+	if (appIcon) DrawIconEx(dc, glyph.left, glyph.top, appIcon, icon, icon, 0, nullptr, DI_NORMAL);
+	else DrawArrowGlyph(dc, glyph, g_theme.text, g_theme.text);
 
 	RECT text = { glyph.right + S(10), tr.top, tr.right - S(140), tr.bottom };
 	TextAt(dc, L"Custom Cursor", text, g_theme.text, g_fontTitle, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
@@ -859,6 +876,7 @@ void ReleasePaintResources()
 {
 	if (s_surface.bitmap) s_surface.Release();
 	if (s_qrBitmap) { DeleteObject(s_qrBitmap); s_qrBitmap = nullptr; s_qrBits = nullptr; }
+	if (s_titleIcon) { DestroyIcon(s_titleIcon); s_titleIcon = nullptr; s_titleIconPx = 0; }
 	for (int i = 0; i < 2; i++)
 		if (s_fontAbout[i]) { DeleteObject(s_fontAbout[i]); s_fontAbout[i] = nullptr; s_fontAboutPx[i] = 0; }
 	// 行图标是 LR_SHARED 的系统句柄，不归我们销毁；只丢引用

@@ -188,7 +188,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show)
 	EnsureAppDirectories();
 	LoadConfig();
 	LoadRoles();
+
+	// 开机静默应用：只装光标，不注册窗口类、不建窗口、不启动动画时钟，装完就退。
+	// 由 shell:startup 里的 Custom Cursor.lnk 带 --apply-silent 触发（见 EnsureStartupEntry）。
+	if (HasStartupArgument())
+	{
+		int code = 0;
+		if (g.startupApplied)
+		{
+			std::wstring error;
+			int applied = 0, live = 0;
+			if (!ApplyAllConfigured(error, applied, live)) code = 1;   // 失败也留着启动项，下次登录重试
+		}
+		else
+		{
+			// 配置里已经不是「已应用」了，启动项却还在：自己剪掉，不让它白跑一辈子
+			std::wstring error;
+			RemoveStartupEntry(error);
+		}
+		if (comResult == S_OK || comResult == S_FALSE) CoUninitialize();
+		return code;
+	}
+
 	HealStaleCursors();   // 配置里什么都没有、系统上却还挂着我们的图（比如数据目录被删了）：这里恢复
+	SyncStartupEntry();   // 启动项与 startup= 对齐（exe 被挪过位置就在这一步改指当前路径）
 
 	g.dpi = GetDpiForSystem();
 	if (g.dpi <= 0) g.dpi = 96;

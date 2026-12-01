@@ -407,7 +407,16 @@ void CommandApplyAll()
 		text += L"（「忙碌」只在程序启动/忙碌时显示，平常鼠标要改请配「箭头」）";
 	else
 		text += L"，鼠标已换成新光标";
-	SetStatus(text);
+
+	// 光标装成功之后才动启动项：装失败就一个字节都不写，免得「每次开机都在装一套失败的东西」
+	std::wstring linkError;
+	g.startupApplied = true;
+	bool linkOk = EnsureStartupEntry(linkError);
+	SaveConfig();
+	if (linkOk) text += L"；已加入开机自动应用";
+	else text += L"；开机启动项写入失败：" + linkError;
+
+	SetStatus(text, !linkOk);
 	if (g_cursorsChanged) g_cursorsChanged();
 	SetUiCursorFile(RoleCachePath(g.roleIndex));    // 窗口里直接换，省得你去桌面上找证据
 	Invalid(ClientRect());
@@ -423,9 +432,24 @@ void CommandApplyWhole()
 	Recompose();
 	SetUiCursorFile(RoleCachePath(g.roleIndex), true);
 	if (g_cursorsChanged) g_cursorsChanged();
+
+	std::wstring linkError;
+	bool linkOk = true;
 	if (ok)
-		SetStatus(L"整套已应用：" + std::to_wstring(applied) + L" 个类型写入，"
-			+ std::to_wstring(live) + L" 个当场生效（形态锁 1 档，动画按画布）");
+	{
+		g.startupApplied = true;
+		linkOk = EnsureStartupEntry(linkError);
+	}
+	SaveConfig();
+
+	if (ok)
+	{
+		std::wstring text = L"整套已应用：" + std::to_wstring(applied) + L" 个类型写入，"
+			+ std::to_wstring(live) + L" 个当场生效（形态锁 1 档，动画按画布）";
+		if (linkOk) text += L"；已加入开机自动应用";
+		else text += L"；开机启动项写入失败：" + linkError;
+		SetStatus(text, !linkOk);
+	}
 	else
 		SetStatus(error.empty() ? L"整套应用失败" : error, true);
 	Invalid(ClientRect());
@@ -433,8 +457,20 @@ void CommandApplyWhole()
 
 void CommandRestoreDefault()
 {
+	// 顺序：先撤启动项，再还原光标。还原到一半失败时启动项绝不能还活着，否则下次登录又把光标装回来。
+	// 真删不掉也不慌：静默启动读到 startup=0 会自己把启动项剪掉，那是第二道保险。
+	g.startupApplied = false;
+	std::wstring linkError;
+	bool linkOk = RemoveStartupEntry(linkError);
+	SaveConfig();
+
 	std::wstring error;
-	if (RestoreBackup(error)) SetStatus(L"已恢复应用前的光标方案");
+	if (RestoreBackup(error))
+	{
+		std::wstring text = L"已恢复应用前的光标方案";
+		if (!linkOk) text += L"；启动项删除失败（" + linkError + L"），下次登录会自行剪掉";
+		SetStatus(text, !linkOk);
+	}
 	else SetStatus(L"恢复默认失败：" + error, true);
 	SetUiCursorFile(std::wstring());
 	if (g_cursorsChanged) g_cursorsChanged();
@@ -452,13 +488,22 @@ void CommandClearAll()
 	g.roleIndex = 0;
 	g_canvasFrame = 0;
 	SaveRoles();
+	// 整套清除 = 系统里一个我们的光标都不剩，启动项也必须走（判据只有一条：还剩不剩我们的光标）
+	g.startupApplied = false;
+	std::wstring linkError;
+	bool linkOk = RemoveStartupEntry(linkError);
+	SaveConfig();
 	std::wstring error;
 	bool ok = RestoreAllToSystemDefaults(error);
 	if (g_cursorsChanged) g_cursorsChanged();
 	SetUiCursorFile(std::wstring());
 	Recompose();
 	if (ok)
-		SetStatus(L"整套已清除：17 个类型全部回到未配置，系统光标已恢复标准");
+	{
+		std::wstring text = L"整套已清除：17 个类型全部回到未配置，系统光标已恢复标准";
+		if (!linkOk) text += L"；启动项删除失败（" + linkError + L"），下次登录会自行剪掉";
+		SetStatus(text, !linkOk);
+	}
 	else
 		SetStatus(error.empty() ? L"整套已清除，但系统光标恢复失败" : error, true);
 	Invalid(ClientRect());

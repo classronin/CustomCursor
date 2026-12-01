@@ -1,6 +1,8 @@
 // p1_platform.cpp - 缩放、主题、字体、双缓冲表面、配置与数据目录。
 #include "core.h"
 #include <shlwapi.h>
+#include <shlobj.h>
+#include <shellapi.h>
 
 #pragma comment(lib, "shlwapi.lib")
 
@@ -253,6 +255,7 @@ void LoadConfig()
 	if (ReadIniInt(body, L"outW", value)) g.outW = value;
 	if (ReadIniInt(body, L"outH", value)) g.outH = value;
 	if (ReadIniInt(body, L"role", value)) g.roleIndex = value;
+	if (ReadIniInt(body, L"startup", value)) g.startupApplied = value != 0;
 
 	if (g.roleIndex < 0 || g.roleIndex >= kRoleCount) g.roleIndex = 0;
 	if (g.outW < 32) g.outW = 32;
@@ -275,6 +278,7 @@ void SaveConfig()
 	text += L"outW=" + std::to_wstring(g.outW) + L"\r\n";
 	text += L"outH=" + std::to_wstring(g.outH) + L"\r\n";
 	text += L"role=" + std::to_wstring(g.roleIndex) + L"\r\n";
+	text += L"startup=" + std::wstring(g.startupApplied ? L"1" : L"0") + L"\r\n";
 
 	std::string raw;
 	for (wchar_t ch : text)
@@ -558,4 +562,222 @@ int SystemCursorSizePx()
 	int v = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
 	if (v < 16) v = 32;
 	return v;
+}
+
+// ---------------------------------------------------------------- 开机自动应用
+// 为什么需要它：登录时 Windows 按方案 + CursorBaseSize 重新贴一遍光标（默认 32px），
+// 我们装进会话的 256px 当场被换掉，桌面箭头就变回「小」。SetSystemCursor 只活一个会话，
+// 所以只能靠启动项在登录后再装一次——这不是兜底，是唯一可行的时机。
+const wchar_t* const kStartupArgument = L"--apply-silent";
+static const wchar_t* kStartupShortcutName = L"Custom Cursor.lnk";
+// 任务管理器「启动」页关掉某一项，就在这里留 12 字节：首字节 03/01 = 禁用，02/00 = 启用
+static const wchar_t* kStartupApprovedKey =
+	L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
+
+static std::wstring HexWord(long value)
+{
+	wchar_t buffer[16] = {};
+	swprintf_s(buffer, L"%08X", (unsigned)value);
+	return buffer;
+}
+
+std::wstring CurrentExePath()
+{
+	wchar_t path[MAX_PATH * 2] = {};
+	DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
+	if (length == 0 || length >= MAX_PATH * 2) return std::wstring();
+	return path;
+}
+
+std::wstring StartupShortcutPath()
+{
+	PWSTR folder = nullptr;
+	if (FAILED(SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_DEFAULT, nullptr, &folder)) || !folder)
+		return std::wstring();
+	std::wstring path = std::wstring(folder) + L"\\" + kStartupShortcutName;
+	CoTaskMemFree(folder);
+	return path;
+}
+
+bool StartupEntryExists()
+{
+	std::wstring link = StartupShortcutPath();
+	if (link.empty()) return false;
+	return GetFileAttributesW(link.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool StartupEntryDisabled()
+{
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+		return false;
+	BYTE data[64] = {};
+	DWORD type = 0, size = sizeof(data);
+	bool disabled = false;
+	if (RegQueryValueExW(key, kStartupShortcutName, nullptr, &type, data, &size) == ERROR_SUCCESS &&
+		type == REG_BINARY && size >= 1)
+		disabled = (data[0] & 1) != 0;
+	RegCloseKey(key);
+	return disabled;
+}
+
+static void EnableStartupEntry()
+{
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+		return;
+	// 12 字节：首字节 02 = 启用，后 11 字节是「禁用时间」的 FILETIME，置 0 等于没被禁用过
+	BYTE data[12] = { 0x02 };
+	RegSetValueExW(key, kStartupShortcutName, 0, REG_BINARY, data, sizeof(data));
+	RegCloseKey(key);
+}
+
+// target / args 传 nullptr 表示那一项不关心
+static bool LoadShortcut(const std::wstring& linkPath, std::wstring* target, std::wstring* args)
+{
+	IShellLinkW* link = nullptr;
+	if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link)) || !link)
+		return false;
+
+	bool ok = false;
+	IPersistFile* file = nullptr;
+	if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file)) && file)
+	{
+		if (SUCCEEDED(file->Load(linkPath.c_str(), STGM_READ)))
+		{
+			if (target)
+			{
+				wchar_t buffer[MAX_PATH * 2] = {};
+				if (SUCCEEDED(link->GetPath(buffer, MAX_PATH * 2, nullptr, SLGP_RAWPATH)))
+					*target = buffer;
+			}
+			if (args)
+			{
+				wchar_t buffer[512] = {};
+				if (SUCCEEDED(link->GetArguments(buffer, 512)))
+					*args = buffer;
+			}
+			ok = true;
+		}
+		file->Release();
+	}
+	link->Release();
+	return ok;
+}
+
+bool ReadStartupEntry(std::wstring& target, std::wstring& args)
+{
+	std::wstring link = StartupShortcutPath();
+	if (link.empty()) return false;
+	return LoadShortcut(link, &target, &args);
+}
+
+bool EnsureStartupEntry(std::wstring& error)
+{
+	error.clear();
+	std::wstring link = StartupShortcutPath();
+	if (link.empty())
+	{
+		error = L"取不到「启动」文件夹路径";
+		return false;
+	}
+	std::wstring exe = CurrentExePath();
+	if (exe.empty())
+	{
+		error = L"取不到自身 exe 路径";
+		return false;
+	}
+
+	// 差量：目标和参数都对就不重写。重写会刷新文件时间戳，让系统把这一项当「新装的启动项」重排。
+	std::wstring target, args;
+	bool same = LoadShortcut(link, &target, &args) &&
+		_wcsicmp(target.c_str(), exe.c_str()) == 0 && args == kStartupArgument;
+
+	if (!same)
+	{
+		IShellLinkW* shell = nullptr;
+		HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&shell);
+		if (FAILED(hr) || !shell)
+		{
+			error = L"创建快捷方式对象失败（0x" + HexWord(hr) + L"）";
+			return false;
+		}
+		shell->SetPath(exe.c_str());
+		shell->SetArguments(kStartupArgument);
+		size_t slash = exe.find_last_of(L'\\');
+		if (slash != std::wstring::npos) shell->SetWorkingDirectory(exe.substr(0, slash).c_str());
+		shell->SetIconLocation(exe.c_str(), 0);
+		shell->SetDescription(L"Custom Cursor：登录后按当前方案重新应用系统光标");
+
+		IPersistFile* file = nullptr;
+		hr = shell->QueryInterface(IID_IPersistFile, (void**)&file);
+		if (SUCCEEDED(hr) && file)
+		{
+			hr = file->Save(link.c_str(), TRUE);
+			file->Release();
+		}
+		shell->Release();
+		if (FAILED(hr))
+		{
+			error = L"写快捷方式失败（0x" + HexWord(hr) + L"）";
+			return false;
+		}
+	}
+
+	// 文件在、但其实被任务管理器关掉了：这种「看起来对」最坑，顺手改回启用
+	if (StartupEntryDisabled()) EnableStartupEntry();
+	return true;
+}
+
+bool RemoveStartupEntry(std::wstring& error)
+{
+	error.clear();
+	std::wstring link = StartupShortcutPath();
+	if (link.empty())
+	{
+		error = L"取不到「启动」文件夹路径";
+		return false;
+	}
+
+	bool ok = true;
+	if (GetFileAttributesW(link.c_str()) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(link.c_str()))
+	{
+		error = L"删除快捷方式失败（错误码 " + std::to_wstring(GetLastError()) + L"）";
+		ok = false;
+	}
+
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS)
+	{
+		RegDeleteValueW(key, kStartupShortcutName);
+		RegCloseKey(key);
+	}
+	return ok;
+}
+
+void SyncStartupEntry()
+{
+	// 配置说「已应用」就该有启动项（含 exe 被挪位置后改指当前路径）；说没有就剪掉。
+	// 启动项和配置不一致的最后一道保证：静默启动时还有一次同样的判断。
+	std::wstring error;
+	if (g.startupApplied) EnsureStartupEntry(error);
+	else if (StartupEntryExists()) RemoveStartupEntry(error);
+}
+
+bool HasStartupArgument()
+{
+	int count = 0;
+	LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &count);
+	if (!argv) return false;
+	bool found = false;
+	for (int i = 1; i < count; i++)
+	{
+		if (_wcsicmp(argv[i], kStartupArgument) == 0)
+		{
+			found = true;
+			break;
+		}
+	}
+	LocalFree(argv);
+	return found;
 }

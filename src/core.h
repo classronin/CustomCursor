@@ -117,6 +117,7 @@ struct AppState
 	int  dragResizeAnchorY = 0;
 	int  dragResizeStartPx = 0;  // 按下时的素材长边像素
 
+	bool startupApplied = false;   // 「应用」成功后为真、「恢复默认/整套清除」置假：决定启动项该留还是该剪
 	bool showAbout = false;        // 作者面板：无按钮，点面板外收起
 
 	bool dragTitle = false;
@@ -269,6 +270,20 @@ struct PaintSurface
 	void End(HDC target);
 	void Release();
 };
+
+// ---------------------------------------------------------------- 开机自动应用
+// 登录时 Windows 会把光标按方案 + CursorBaseSize 重贴一遍（默认 32px），刚装的 256px 当场缩水，
+// 所以必须登录后再装一次。形态：%APPDATA%\...\Startup\Custom Cursor.lnk → 本 exe --apply-silent。
+extern const wchar_t* const kStartupArgument;   // L"--apply-silent"
+std::wstring StartupShortcutPath();             // 空串 = 取不到「启动」文件夹
+bool StartupEntryExists();
+bool StartupEntryDisabled();                    // 任务管理器里被关掉：文件在、永不运行
+bool ReadStartupEntry(std::wstring& target, std::wstring& args);   // 只读核对（uicheck 用）
+bool EnsureStartupEntry(std::wstring& error);   // 差量：目标和参数都一致就不重写
+bool RemoveStartupEntry(std::wstring& error);   // 删 .lnk + 清 StartupApproved 标记
+void SyncStartupEntry();                        // 正常启动时按 g.startupApplied 校准
+bool HasStartupArgument();                      // 命令行是否带 --apply-silent
+std::wstring CurrentExePath();
 
 std::wstring AppDataDirectory();
 std::wstring AppConfigPath();
